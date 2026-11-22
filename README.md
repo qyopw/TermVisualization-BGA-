@@ -1,6 +1,8 @@
 ﻿# TermVisualization-BGA
 
-Небольшое приложение на C++17 и SDL2 для просмотра STL-модели и температурных датчиков. Модель и точки растеризуются на CPU, а SDL2 создаёт окно и передаёт события мыши и клавиатуры. На Linux приложение получает температуры в отдельном потоке через SocketCAN. Целевая платформа — Raspberry Pi Zero W v1.1 с Raspberry Pi OS 32-bit и CAN-контроллером MCP2515.
+Небольшое приложение на C++17 и SDL2 для просмотра STL-модели и температурных датчиков. На Linux, включая Raspberry Pi Zero W v1.1, модель преобразуется и растеризуется на GPU через OpenGL ES 2.0; SDL создаёт окно и передаёт события мыши и клавиатуры. Точки датчиков, панели и текст остаются 2D-слоем приложения. На macOS и Windows используется прежний CPU-рендерер. На Linux приложение получает температуры в отдельном потоке через SocketCAN. Целевая платформа — Raspberry Pi Zero W v1.1 с Raspberry Pi OS 32-bit и CAN-контроллером MCP2515.
+
+При запуске Linux-сборка выводит строку `OpenGL ES renderer` с именем активного графического драйвера.
 
 ## Данные
 
@@ -62,7 +64,7 @@ SocketCAN устанавливает фильтры только для наст
 ```bash
 sudo apt update
 sudo apt full-upgrade -y
-sudo apt install -y git build-essential cmake pkg-config libsdl2-dev can-utils
+sudo apt install -y git build-essential cmake pkg-config libsdl2-dev libgles-dev can-utils
 ```
 
 Склонируйте репозиторий в каталог `/home/user/git/TermVisualization-BGA-`. (или любой другой по вашему желанию).
@@ -119,7 +121,17 @@ git pull
 
 Скрипт `rebuild.sh` находится в корне репозитория. Он переходит в каталог
 проекта, конфигурирует сборку CMake в режиме `Release` и компилирует приложение
-в один поток. Если сборка завершилась ошибкой, скрипт останавливается.
+в один поток. На Linux OpenGL ES включён по умолчанию. Если сборка завершилась
+ошибкой, скрипт останавливается.
+
+Для явной настройки OpenGL ES можно использовать команды:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBGA_USE_OPENGLES=ON
+cmake --build build --parallel 1
+```
+
+Параметр `-DBGA_USE_OPENGLES=OFF` собирает прежний CPU-рендерер.
 
 Если скрипт не запускается с ошибкой `Permission denied`, добавьте право
 исполнения:
@@ -160,7 +172,7 @@ chmod +x rebuild.sh
 ## Разработка на macOS (Visual Studio Code)
 
 Установите Xcode Command Line Tools, Homebrew и расширение C/C++ для VS Code.
-В терминале установите SDL2 и CMake:
+В терминале установите SDL2 и CMake. На macOS используется CPU-рендерер:
 
 ```bash
 xcode-select --install

@@ -1,5 +1,11 @@
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
+#ifndef BGA_USE_OPENGLES
+#define BGA_USE_OPENGLES 0
+#endif
+#if BGA_USE_OPENGLES
+#include <GLES2/gl2.h>
+#endif
 #include "embedded_assets.h"
 #include "can_receiver.hpp"
 #include "sensor_state.hpp"
@@ -23,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -121,12 +128,13 @@ constexpr int kAutoPerspButtonH = 24;
 
 using Pixel = std::uint32_t;
 
-// Packs RGB channels into the renderer's opaque ARGB format.
+// Packs RGB channels into opaque byte-ordered RGBA storage.
 constexpr Pixel rgb(int red, int green, int blue) {
+    // Store byte-ordered RGBA so the CPU overlay can be uploaded directly to GLES.
     return 0xFF000000u |
-           (static_cast<Pixel>(red & 0xFF) << 16) |
+           (static_cast<Pixel>(blue & 0xFF) << 16) |
            (static_cast<Pixel>(green & 0xFF) << 8) |
-           static_cast<Pixel>(blue & 0xFF);
+           static_cast<Pixel>(red & 0xFF);
 }
 
 // Adds two three-dimensional vectors component-wise.
@@ -518,22 +526,56 @@ public:
         : mesh_(std::move(mesh)), sensors_(sensors), canEnabled_(canEnabled),
           canIds_(std::move(canIds)),
           temperatureStep_(temperatureStep),
-          pixels_(static_cast<std::size_t>(kWidth) * kHeight),
-          depthBuffer_(static_cast<std::size_t>(kWidth) * kHeight,
-                       std::numeric_limits<double>::infinity()) {
+          pixels_(static_cast<std::size_t>(kWidth) * kHeight)
+#if !BGA_USE_OPENGLES
+          , depthBuffer_(static_cast<std::size_t>(kWidth) * kHeight,
+                         std::numeric_limits<double>::infinity())
+#endif
+    {
         try {
             groupVisible_.fill(true);
             groupExpanded_.fill(true);
             loadConfig();
+#if BGA_USE_OPENGLES
+            if (SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2) != 0 ||
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0) != 0 ||
+                SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+                                    SDL_GL_CONTEXT_PROFILE_ES) != 0 ||
+                SDL_GL_SetAttribute(SDL_GL_ACCELERATED_VISUAL, 1) != 0 ||
+                SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16) != 0 ||
+                SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1) != 0) {
+                throw std::runtime_error(std::string("SDL GLES attributes error: ") +
+                                         SDL_GetError());
+            }
+#endif
             window_ = SDL_CreateWindow(
                 "BGA Temperature Visualizer", SDL_WINDOWPOS_CENTERED,
                 SDL_WINDOWPOS_CENTERED, kWidth, kHeight,
-                SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
+#if BGA_USE_OPENGLES
+                    | SDL_WINDOW_OPENGL
+#endif
+            );
             if (window_ == nullptr) {
                 throw std::runtime_error(
                     std::string("SDL window error: ") + SDL_GetError());
             }
 
+#if BGA_USE_OPENGLES
+            glContext_ = SDL_GL_CreateContext(window_);
+            if (glContext_ == nullptr) {
+                throw std::runtime_error(std::string("OpenGL ES context error: ") +
+                                         SDL_GetError());
+            }
+            initializeGlResources();
+            glVsyncEnabled_ = SDL_GL_SetSwapInterval(1) == 0;
+            const GLubyte* renderer = glGetString(GL_RENDERER);
+            std::cout << "OpenGL ES renderer: "
+                      << (renderer != nullptr
+                              ? reinterpret_cast<const char*>(renderer)
+                              : "unknown")
+                      << '\n';
+#else
             renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
             if (renderer_ == nullptr) {
                 throw std::runtime_error(
@@ -545,7 +587,7 @@ public:
             }
 
             texture_ = SDL_CreateTexture(
-                renderer_, SDL_PIXELFORMAT_ARGB8888,
+                renderer_, SDL_PIXELFORMAT_RGBA32,
                 SDL_TEXTUREACCESS_STREAMING, kWidth, kHeight);
             if (texture_ == nullptr) {
                 throw std::runtime_error(
@@ -555,6 +597,7 @@ public:
                 throw std::runtime_error(
                     std::string("SDL texture blend error: ") + SDL_GetError());
             }
+#endif
         } catch (...) {
             releaseSdlResources();
             SDL_Quit();
@@ -581,7 +624,13 @@ public:
                 running = handleEvent(event) && running;
             }
             drawFrame();
+#if BGA_USE_OPENGLES
+            if (!glVsyncEnabled_) {
+                SDL_Delay(16);
+            }
+#else
             SDL_Delay(16);
+#endif
         }
         saveConfig();
         return 0;
@@ -589,15 +638,45 @@ public:
 
 private:
     SDL_Window* window_ = nullptr;
+#if BGA_USE_OPENGLES
+    SDL_GLContext glContext_ = nullptr;
+    GLuint glModelProgram_ = 0;
+    GLuint glOverlayProgram_ = 0;
+    GLuint glModelBuffer_ = 0;
+    GLuint glTransparentBuffer_ = 0;
+    GLuint glOverlayBuffer_ = 0;
+    GLuint glOverlayTexture_ = 0;
+    GLint glModelPositionAttribute_ = -1;
+    GLint glModelNormalAttribute_ = -1;
+    GLint glModelHeadingUniform_ = -1;
+    GLint glModelPitchUniform_ = -1;
+    GLint glModelDistanceUniform_ = -1;
+    GLint glModelZOffsetUniform_ = -1;
+    GLint glModelAlphaUniform_ = -1;
+    GLint glOverlayPositionAttribute_ = -1;
+    GLint glOverlayUvAttribute_ = -1;
+    GLint glOverlayTextureUniform_ = -1;
+    bool glVsyncEnabled_ = false;
+    struct GpuVertex {
+        GLfloat position[3];
+        GLfloat normal[3];
+    };
+    std::vector<GpuVertex> glModelVertices_;
+    std::vector<GpuVertex> glTransparentVertices_;
+    std::vector<std::pair<double, std::size_t>> glTransparentOrder_;
+#else
     SDL_Renderer* renderer_ = nullptr;
     SDL_Texture* texture_ = nullptr;
+#endif
     Mesh mesh_;
     SensorState& sensors_;
     bool canEnabled_ = false;
     std::vector<std::uint32_t> canIds_;
     double temperatureStep_ = kDefaultTemperatureStepC;
     std::vector<Pixel> pixels_;
+#if !BGA_USE_OPENGLES
     std::vector<double> depthBuffer_;
+#endif
     double heading_ = 35.0;
     double pitch_ = 20.0;
     double distance_ = 18.0;
@@ -625,6 +704,21 @@ private:
 
     // Destroys partially or fully initialized SDL objects safely.
     void releaseSdlResources() noexcept {
+#if BGA_USE_OPENGLES
+        if (glContext_ != nullptr) {
+            if (window_ != nullptr) {
+                SDL_GL_MakeCurrent(window_, glContext_);
+            }
+            if (glOverlayTexture_ != 0) glDeleteTextures(1, &glOverlayTexture_);
+            if (glOverlayBuffer_ != 0) glDeleteBuffers(1, &glOverlayBuffer_);
+            if (glTransparentBuffer_ != 0) glDeleteBuffers(1, &glTransparentBuffer_);
+            if (glModelBuffer_ != 0) glDeleteBuffers(1, &glModelBuffer_);
+            if (glOverlayProgram_ != 0) glDeleteProgram(glOverlayProgram_);
+            if (glModelProgram_ != 0) glDeleteProgram(glModelProgram_);
+            SDL_GL_DeleteContext(glContext_);
+            glContext_ = nullptr;
+        }
+#else
         if (texture_ != nullptr) {
             SDL_DestroyTexture(texture_);
             texture_ = nullptr;
@@ -633,11 +727,194 @@ private:
             SDL_DestroyRenderer(renderer_);
             renderer_ = nullptr;
         }
+#endif
         if (window_ != nullptr) {
             SDL_DestroyWindow(window_);
             window_ = nullptr;
         }
     }
+
+#if BGA_USE_OPENGLES
+    static GLuint compileGlShader(GLenum type, const char* source) {
+        const GLuint shader = glCreateShader(type);
+        if (shader == 0) {
+            throw std::runtime_error("OpenGL ES could not create a shader.");
+        }
+        glShaderSource(shader, 1, &source, nullptr);
+        glCompileShader(shader);
+        GLint compiled = GL_FALSE;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+        if (compiled != GL_TRUE) {
+            GLint logLength = 0;
+            glGetShaderiv(shader, GL_INFO_LOG_LENGTH, &logLength);
+            std::string log(static_cast<std::size_t>(std::max(logLength, 1)), '\0');
+            glGetShaderInfoLog(shader, logLength, nullptr, log.data());
+            glDeleteShader(shader);
+            throw std::runtime_error("OpenGL ES shader compilation failed: " + log);
+        }
+        return shader;
+    }
+
+    static GLuint linkGlProgram(const char* vertexSource,
+                                const char* fragmentSource) {
+        const GLuint vertexShader = compileGlShader(GL_VERTEX_SHADER, vertexSource);
+        GLuint fragmentShader = 0;
+        GLuint program = 0;
+        try {
+            fragmentShader = compileGlShader(GL_FRAGMENT_SHADER, fragmentSource);
+            program = glCreateProgram();
+            if (program == 0) {
+                throw std::runtime_error("OpenGL ES could not create a program.");
+            }
+            glAttachShader(program, vertexShader);
+            glAttachShader(program, fragmentShader);
+            glLinkProgram(program);
+            GLint linked = GL_FALSE;
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
+            if (linked != GL_TRUE) {
+                GLint logLength = 0;
+                glGetProgramiv(program, GL_INFO_LOG_LENGTH, &logLength);
+                std::string log(static_cast<std::size_t>(std::max(logLength, 1)), '\0');
+                glGetProgramInfoLog(program, logLength, nullptr, log.data());
+                throw std::runtime_error("OpenGL ES program link failed: " + log);
+            }
+        } catch (...) {
+            if (program != 0) glDeleteProgram(program);
+            if (fragmentShader != 0) glDeleteShader(fragmentShader);
+            glDeleteShader(vertexShader);
+            throw;
+        }
+        glDeleteShader(vertexShader);
+        glDeleteShader(fragmentShader);
+        return program;
+    }
+
+    void initializeGlResources() {
+        static constexpr char modelVertexShader[] = R"(
+            precision highp float;
+            attribute vec3 a_position;
+            attribute vec3 a_normal;
+            uniform vec2 u_heading;
+            uniform vec2 u_pitch;
+            uniform float u_distance;
+            uniform float u_z_offset;
+            varying lowp vec3 v_color;
+            void main() {
+                float x = a_position.x * u_heading.x - a_position.y * u_heading.y;
+                float horizontal_y = a_position.x * u_heading.y + a_position.y * u_heading.x;
+                float z_point = a_position.z + u_z_offset;
+                float y = horizontal_y * u_pitch.x - z_point * u_pitch.y;
+                float z = horizontal_y * u_pitch.y + z_point * u_pitch.x;
+                float depth = u_distance - z;
+
+                float normal_x = a_normal.x * u_heading.x - a_normal.y * u_heading.y;
+                float normal_horizontal_y = a_normal.x * u_heading.y + a_normal.y * u_heading.x;
+                float normal_y = normal_horizontal_y * u_pitch.x - a_normal.z * u_pitch.y;
+                float normal_z = normal_horizontal_y * u_pitch.y + a_normal.z * u_pitch.x;
+                vec3 normal = normalize(vec3(normal_x, normal_y, normal_z));
+                float brightness = 0.38 + 0.62 * abs(dot(normal, normalize(vec3(-0.35, -0.45, 0.82))));
+                v_color = vec3(154.0, 177.0, 202.0) * (brightness / 255.0);
+
+                float near_plane = 0.1;
+                float far_plane = 100.0;
+                float clip_z = ((far_plane + near_plane) / (far_plane - near_plane)) * depth
+                    - (2.0 * far_plane * near_plane) / (far_plane - near_plane);
+                gl_Position = vec4(1.025 * x - 0.32 * depth,
+                                   1.7083333333 * y + 0.0833333333 * depth,
+                                   clip_z, depth);
+            }
+        )";
+        static constexpr char modelFragmentShader[] = R"(
+            precision mediump float;
+            uniform float u_alpha;
+            varying lowp vec3 v_color;
+            void main() {
+                gl_FragColor = vec4(v_color, u_alpha);
+            }
+        )";
+        static constexpr char overlayVertexShader[] = R"(
+            precision highp float;
+            attribute vec2 a_position;
+            attribute vec2 a_uv;
+            varying vec2 v_uv;
+            void main() {
+                gl_Position = vec4(a_position, 0.0, 1.0);
+                v_uv = a_uv;
+            }
+        )";
+        static constexpr char overlayFragmentShader[] = R"(
+            precision mediump float;
+            uniform sampler2D u_texture;
+            varying vec2 v_uv;
+            void main() {
+                gl_FragColor = texture2D(u_texture, v_uv);
+            }
+        )";
+
+        glModelProgram_ = linkGlProgram(modelVertexShader, modelFragmentShader);
+        glOverlayProgram_ = linkGlProgram(overlayVertexShader, overlayFragmentShader);
+        glModelPositionAttribute_ = glGetAttribLocation(glModelProgram_, "a_position");
+        glModelNormalAttribute_ = glGetAttribLocation(glModelProgram_, "a_normal");
+        glModelHeadingUniform_ = glGetUniformLocation(glModelProgram_, "u_heading");
+        glModelPitchUniform_ = glGetUniformLocation(glModelProgram_, "u_pitch");
+        glModelDistanceUniform_ = glGetUniformLocation(glModelProgram_, "u_distance");
+        glModelZOffsetUniform_ = glGetUniformLocation(glModelProgram_, "u_z_offset");
+        glModelAlphaUniform_ = glGetUniformLocation(glModelProgram_, "u_alpha");
+        glOverlayPositionAttribute_ =
+            glGetAttribLocation(glOverlayProgram_, "a_position");
+        glOverlayUvAttribute_ = glGetAttribLocation(glOverlayProgram_, "a_uv");
+        glOverlayTextureUniform_ =
+            glGetUniformLocation(glOverlayProgram_, "u_texture");
+
+        glModelVertices_.reserve(mesh_.triangles.size() * 3);
+        for (const Triangle& triangle : mesh_.triangles) {
+            const GLfloat normal[3]{static_cast<GLfloat>(triangle.normal.x),
+                                    static_cast<GLfloat>(triangle.normal.y),
+                                    static_cast<GLfloat>(triangle.normal.z)};
+            for (const Vec3 point : {triangle.a, triangle.b, triangle.c}) {
+                glModelVertices_.push_back({
+                    {static_cast<GLfloat>(point.x), static_cast<GLfloat>(point.y),
+                     static_cast<GLfloat>(point.z)},
+                    {normal[0], normal[1], normal[2]},
+                });
+            }
+        }
+        glTransparentVertices_.reserve(glModelVertices_.size());
+        glTransparentOrder_.reserve(mesh_.triangles.size());
+
+        glGenBuffers(1, &glModelBuffer_);
+        glBindBuffer(GL_ARRAY_BUFFER, glModelBuffer_);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(glModelVertices_.size() * sizeof(GpuVertex)),
+                     glModelVertices_.data(), GL_STATIC_DRAW);
+        glGenBuffers(1, &glTransparentBuffer_);
+
+        static constexpr GLfloat overlayVertices[]{
+            -1.0f, -1.0f, 0.0f, 1.0f,   1.0f, -1.0f, 1.0f, 1.0f,
+            -1.0f,  1.0f, 0.0f, 0.0f,  -1.0f,  1.0f, 0.0f, 0.0f,
+             1.0f, -1.0f, 1.0f, 1.0f,   1.0f,  1.0f, 1.0f, 0.0f,
+        };
+        glGenBuffers(1, &glOverlayBuffer_);
+        glBindBuffer(GL_ARRAY_BUFFER, glOverlayBuffer_);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(overlayVertices), overlayVertices,
+                     GL_STATIC_DRAW);
+
+        glGenTextures(1, &glOverlayTexture_);
+        glBindTexture(GL_TEXTURE_2D, glOverlayTexture_);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, kWidth, kHeight, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+
+        const GLenum error = glGetError();
+        if (error != GL_NO_ERROR) {
+            throw std::runtime_error("OpenGL ES resource initialization failed (error " +
+                                     std::to_string(error) + ").");
+        }
+    }
+#endif
 
     // Toggles visibility of one valid kernel group.
     void toggleGroupVisibility(int group) {
@@ -864,12 +1141,12 @@ private:
     // Blends foreground color over background using an 8-bit alpha value.
     static Pixel blend(Pixel background, Pixel foreground, int alpha) {
         const int inverse = 255 - alpha;
-        const int red = (((background >> 16) & 0xFF) * inverse +
-                         ((foreground >> 16) & 0xFF) * alpha) / 255;
+        const int red = ((background & 0xFF) * inverse +
+                         (foreground & 0xFF) * alpha) / 255;
         const int green = (((background >> 8) & 0xFF) * inverse +
                            ((foreground >> 8) & 0xFF) * alpha) / 255;
-        const int blue = ((background & 0xFF) * inverse +
-                          (foreground & 0xFF) * alpha) / 255;
+        const int blue = (((background >> 16) & 0xFF) * inverse +
+                          ((foreground >> 16) & 0xFF) * alpha) / 255;
         return rgb(red, green, blue);
     }
 
@@ -955,6 +1232,7 @@ private:
         });
     }
 
+#if !BGA_USE_OPENGLES
     // Computes the signed edge function used for triangle rasterization.
     static double edge(double ax, double ay, double bx, double by,
                        double px, double py) {
@@ -1011,6 +1289,7 @@ private:
             }
         }
     }
+#endif
 
     // Maps a temperature to the viewer's existing heat-map colors.
     Pixel temperatureColor(double temperature) const {
@@ -1025,7 +1304,8 @@ private:
                    static_cast<int>(255 * (1.0 - fraction)), 0);
     }
 
-    // Projects and rasterizes the complete STL mesh.
+    // Projects and rasterizes the STL mesh in the CPU-only desktop fallback.
+#if !BGA_USE_OPENGLES
     void drawModel() {
         std::fill(depthBuffer_.begin(), depthBuffer_.end(),
                   std::numeric_limits<double>::infinity());
@@ -1068,6 +1348,162 @@ private:
             rasterTriangle(triangle.points, triangle.color, alpha, opaque);
         }
     }
+#endif
+
+#if BGA_USE_OPENGLES
+    struct GlViewport {
+        int x = 0;
+        int y = 0;
+        int width = kWidth;
+        int height = kHeight;
+    };
+
+    GlViewport updateGlViewport() const {
+        int drawableWidth = 0;
+        int drawableHeight = 0;
+        SDL_GL_GetDrawableSize(window_, &drawableWidth, &drawableHeight);
+        const double scale = std::min(
+            static_cast<double>(drawableWidth) / kWidth,
+            static_cast<double>(drawableHeight) / kHeight);
+        const int width = std::max(1, static_cast<int>(std::lround(kWidth * scale)));
+        const int height = std::max(1, static_cast<int>(std::lround(kHeight * scale)));
+        return {(drawableWidth - width) / 2, (drawableHeight - height) / 2,
+                width, height};
+    }
+
+    void bindModelVertexAttributes() const {
+        glEnableVertexAttribArray(static_cast<GLuint>(glModelPositionAttribute_));
+        glEnableVertexAttribArray(static_cast<GLuint>(glModelNormalAttribute_));
+        glVertexAttribPointer(static_cast<GLuint>(glModelPositionAttribute_), 3,
+                              GL_FLOAT, GL_FALSE, sizeof(GpuVertex),
+                              reinterpret_cast<const void*>(offsetof(GpuVertex, position)));
+        glVertexAttribPointer(static_cast<GLuint>(glModelNormalAttribute_), 3,
+                              GL_FLOAT, GL_FALSE, sizeof(GpuVertex),
+                              reinterpret_cast<const void*>(offsetof(GpuVertex, normal)));
+    }
+
+    void setGlCameraUniforms() const {
+        const double radians = 3.14159265358979323846 / 180.0;
+        const double heading = heading_ * radians;
+        const double pitch = pitch_ * radians;
+        glUniform2f(glModelHeadingUniform_, static_cast<GLfloat>(std::cos(heading)),
+                    static_cast<GLfloat>(std::sin(heading)));
+        glUniform2f(glModelPitchUniform_, static_cast<GLfloat>(std::cos(pitch)),
+                    static_cast<GLfloat>(std::sin(pitch)));
+        glUniform1f(glModelDistanceUniform_, static_cast<GLfloat>(distance_));
+        glUniform1f(glModelZOffsetUniform_, static_cast<GLfloat>(modelZOffset_));
+    }
+
+    void drawGlModel(const GlViewport& viewport) {
+        const int modelWidth = static_cast<int>(std::lround(
+            static_cast<double>(viewport.width) * kPanelX / kWidth));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(viewport.x, viewport.y, modelWidth, viewport.height);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glUseProgram(glModelProgram_);
+        setGlCameraUniforms();
+        glBindBuffer(GL_ARRAY_BUFFER, glModelBuffer_);
+        bindModelVertexAttributes();
+
+        if (transparency_ <= 0.001) {
+            glDisable(GL_BLEND);
+            glEnable(GL_DEPTH_TEST);
+            glDepthFunc(GL_LESS);
+            glDepthMask(GL_TRUE);
+            glUniform1f(glModelAlphaUniform_, 1.0f);
+            glDrawArrays(GL_TRIANGLES, 0,
+                         static_cast<GLsizei>(glModelVertices_.size()));
+        } else {
+            const double radians = 3.14159265358979323846 / 180.0;
+            const double sinHeading = std::sin(heading_ * radians);
+            const double cosHeading = std::cos(heading_ * radians);
+            const double sinPitch = std::sin(pitch_ * radians);
+            const double cosPitch = std::cos(pitch_ * radians);
+            glTransparentOrder_.clear();
+            for (std::size_t face = 0; face < mesh_.triangles.size(); ++face) {
+                const Triangle& triangle = mesh_.triangles[face];
+                const Vec3 center = (triangle.a + triangle.b + triangle.c) * (1.0 / 3.0);
+                const double horizontalY = center.x * sinHeading + center.y * cosHeading;
+                const double rotatedZ = horizontalY * sinPitch +
+                    (center.z + modelZOffset_) * cosPitch;
+                glTransparentOrder_.emplace_back(distance_ - rotatedZ, face);
+            }
+            std::sort(glTransparentOrder_.begin(), glTransparentOrder_.end(),
+                      [](const auto& left, const auto& right) {
+                          return left.first > right.first;
+                      });
+            glTransparentVertices_.clear();
+            for (const auto& orderedFace : glTransparentOrder_) {
+                const std::size_t firstVertex = orderedFace.second * 3;
+                glTransparentVertices_.insert(
+                    glTransparentVertices_.end(),
+                    glModelVertices_.begin() + static_cast<std::ptrdiff_t>(firstVertex),
+                    glModelVertices_.begin() + static_cast<std::ptrdiff_t>(firstVertex + 3));
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, glTransparentBuffer_);
+            glBufferData(GL_ARRAY_BUFFER,
+                         static_cast<GLsizeiptr>(glTransparentVertices_.size() *
+                                                 sizeof(GpuVertex)),
+                         glTransparentVertices_.data(), GL_STREAM_DRAW);
+            bindModelVertexAttributes();
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUniform1f(glModelAlphaUniform_,
+                        static_cast<GLfloat>(1.0 - transparency_));
+            glDrawArrays(GL_TRIANGLES, 0,
+                         static_cast<GLsizei>(glTransparentVertices_.size()));
+        }
+
+        glDisableVertexAttribArray(static_cast<GLuint>(glModelPositionAttribute_));
+        glDisableVertexAttribArray(static_cast<GLuint>(glModelNormalAttribute_));
+        glDepthMask(GL_TRUE);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+    }
+
+    void drawGlOverlay(const GlViewport& viewport) {
+        glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+        glBindTexture(GL_TEXTURE_2D, glOverlayTexture_);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RGBA,
+                        GL_UNSIGNED_BYTE, pixels_.data());
+        glUseProgram(glOverlayProgram_);
+        glActiveTexture(GL_TEXTURE0);
+        glUniform1i(glOverlayTextureUniform_, 0);
+        glBindBuffer(GL_ARRAY_BUFFER, glOverlayBuffer_);
+        glEnableVertexAttribArray(static_cast<GLuint>(glOverlayPositionAttribute_));
+        glEnableVertexAttribArray(static_cast<GLuint>(glOverlayUvAttribute_));
+        glVertexAttribPointer(static_cast<GLuint>(glOverlayPositionAttribute_), 2,
+                              GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), nullptr);
+        glVertexAttribPointer(static_cast<GLuint>(glOverlayUvAttribute_), 2,
+                              GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
+                              reinterpret_cast<const void*>(2 * sizeof(GLfloat)));
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+        glDisableVertexAttribArray(static_cast<GLuint>(glOverlayPositionAttribute_));
+        glDisableVertexAttribArray(static_cast<GLuint>(glOverlayUvAttribute_));
+    }
+
+    void drawGlFrame() {
+        int drawableWidth = 0;
+        int drawableHeight = 0;
+        SDL_GL_GetDrawableSize(window_, &drawableWidth, &drawableHeight);
+        glViewport(0, 0, drawableWidth, drawableHeight);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(25.0f / 255.0f, 31.0f / 255.0f, 41.0f / 255.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const GlViewport viewport = updateGlViewport();
+        glViewport(viewport.x, viewport.y, viewport.width, viewport.height);
+        drawGlModel(viewport);
+    }
+#endif
 
     // Draws visible sensor markers from a thread-safe state snapshot.
     void drawSensors(const std::vector<Sensor>& sensors) {
@@ -1282,6 +1718,17 @@ private:
 
     // Renders one complete frame using SDL's streaming texture.
     void drawFrame() {
+#if BGA_USE_OPENGLES
+        drawGlFrame();
+        std::fill(pixels_.begin(), pixels_.end(), Pixel{0});
+        const std::vector<Sensor> sensors = sensors_.snapshot();
+        drawSensors(sensors);
+        drawBottomControls();
+        drawPanel(sensors);
+        drawAutoPerspButton();
+        drawGlOverlay(updateGlViewport());
+        SDL_GL_SwapWindow(window_);
+#else
         std::fill(pixels_.begin(), pixels_.end(), rgb(25, 31, 41));
         const std::vector<Sensor> sensors = sensors_.snapshot();
         drawModel();
@@ -1313,6 +1760,7 @@ private:
                                      SDL_GetError());
         }
         SDL_RenderPresent(renderer_);
+#endif
     }
 
     // Sets model transparency from the horizontal slider position.
@@ -1355,14 +1803,33 @@ private:
         distance_ = std::clamp(distance_ * factor, 7.0, 60.0);
     }
 
+    std::pair<int, int> mapMouseCoordinates(int x, int y) const {
+#if BGA_USE_OPENGLES
+        int windowWidth = 0;
+        int windowHeight = 0;
+        SDL_GetWindowSize(window_, &windowWidth, &windowHeight);
+        const double scale = std::min(
+            static_cast<double>(windowWidth) / kWidth,
+            static_cast<double>(windowHeight) / kHeight);
+        if (scale <= 0.0) {
+            return {x, y};
+        }
+        const double offsetX = (windowWidth - kWidth * scale) * 0.5;
+        const double offsetY = (windowHeight - kHeight * scale) * 0.5;
+        return {static_cast<int>((x - offsetX) / scale),
+                static_cast<int>((y - offsetY) / scale)};
+#else
+        return {x, y};
+#endif
+    }
+
     // Handles window, mouse, wheel, and keyboard events.
     bool handleEvent(const SDL_Event& event) {
         if (event.type == SDL_QUIT) {
             return false;
         }
         if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
-            const int x = event.button.x;
-            const int y = event.button.y;
+            const auto [x, y] = mapMouseCoordinates(event.button.x, event.button.y);
             if (x >= kBottomSliderX - 10 &&
                 x <= kBottomSliderX + kBottomSliderWidth + 10 &&
                 y >= kModelTransparencyY + 4 && y <= kModelTransparencyY + 22) {
@@ -1413,21 +1880,23 @@ private:
             changingTransparency_ = false;
             changingModelZOffset_ = false;
         } else if (event.type == SDL_MOUSEMOTION) {
+            const auto [x, y] = mapMouseCoordinates(event.motion.x, event.motion.y);
             if (changingTransparency_) {
-                setTransparency(event.motion.x);
+                setTransparency(x);
             } else if (changingModelZOffset_) {
-                setModelZOffset(event.motion.x);
+                setModelZOffset(x);
             } else if (rotating_) {
-                heading_ -= (event.motion.x - lastMouseX_) * 0.6;
+                heading_ -= (x - lastMouseX_) * 0.6;
                 pitch_ = std::clamp(
-                    pitch_ + (event.motion.y - lastMouseY_) * 0.6, -85.0, 85.0);
-                lastMouseX_ = event.motion.x;
-                lastMouseY_ = event.motion.y;
+                    pitch_ + (y - lastMouseY_) * 0.6, -85.0, 85.0);
+                lastMouseX_ = x;
+                lastMouseY_ = y;
             }
         } else if (event.type == SDL_MOUSEWHEEL) {
             int x = 0;
             int y = 0;
             SDL_GetMouseState(&x, &y);
+            std::tie(x, y) = mapMouseCoordinates(x, y);
             if (x >= kPanelX && y >= 102 && y < kHeight - 30) {
                 tableScroll_ -= event.wheel.y;
             } else if (event.wheel.y > 0) {

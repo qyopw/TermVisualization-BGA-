@@ -10,6 +10,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Threads REQUIRED)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(BGA_OPENGLES_DEFAULT ON)
+else()
+    set(BGA_OPENGLES_DEFAULT OFF)
+endif()
+option(BGA_USE_OPENGLES
+    "Render the STL model with OpenGL ES 2.0 (enabled by default on Linux)"
+    ${BGA_OPENGLES_DEFAULT})
+
 # Embed the project data so the resulting executable can be copied on its own.
 file(READ "${PROJECT_SOURCE_DIR}/data/model.stl" MODEL_STL_HEX HEX)
 file(READ "${PROJECT_SOURCE_DIR}/data/sensors.csv" SENSOR_CSV_HEX HEX)
@@ -62,6 +71,21 @@ add_executable(bga_visualizer
 )
 target_include_directories(bga_visualizer PRIVATE "${PROJECT_BINARY_DIR}/generated")
 target_link_libraries(bga_visualizer PRIVATE ${BGA_SDL_TARGET} Threads::Threads)
+
+if(BGA_USE_OPENGLES)
+    find_path(BGA_GLES2_INCLUDE_DIR GLES2/gl2.h)
+    find_library(BGA_GLES2_LIBRARY NAMES GLESv2)
+    if(NOT BGA_GLES2_INCLUDE_DIR OR NOT BGA_GLES2_LIBRARY)
+        message(FATAL_ERROR
+            "OpenGL ES 2.0 development files were not found. Install libgles-dev "
+            "(Debian/Raspberry Pi OS), or configure with -DBGA_USE_OPENGLES=OFF.")
+    endif()
+    target_include_directories(bga_visualizer PRIVATE "${BGA_GLES2_INCLUDE_DIR}")
+    target_link_libraries(bga_visualizer PRIVATE "${BGA_GLES2_LIBRARY}")
+    target_compile_definitions(bga_visualizer PRIVATE BGA_USE_OPENGLES=1)
+else()
+    target_compile_definitions(bga_visualizer PRIVATE BGA_USE_OPENGLES=0)
+endif()
 
 # SocketCAN is a Linux kernel API. Keep it out of non-Linux builds so the
 # visualizer remains usable there in --no-can mode.
